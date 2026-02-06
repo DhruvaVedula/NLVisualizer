@@ -1,0 +1,461 @@
+# server.py
+from mcp.server.fastmcp import FastMCP
+from dotenv import load_dotenv
+import os
+import requests
+import json
+import pandas as pd
+import plotly.express as px
+from sqlalchemy import create_engine # Kept if you might use SQLAlchemy features later
+import psycopg2
+
+# Load environment variables from .env file (primarily for Azure keys here)
+load_dotenv()
+
+# Create an MCP server
+mcp = FastMCP("Demo")
+
+
+# Add an addition tool
+@mcp.tool()
+def add(a: int, b: int) -> int:
+    """Add two numbers"""
+    return a + b
+
+# --- Local PostgreSQL Database connection details ---
+# These will be injected by docker-compose environment variables
+db_host = os.getenv("DB_HOST", "postgres-db") # Default to service name in docker-compose
+db_name = os.getenv("DB_NAME", "mcpdb")
+db_user = os.getenv("DB_USER", "mcpuser")
+db_password = os.getenv("DB_PASSWORD") # No default, should be provided
+db_port = os.getenv("DB_PORT", "5432")
+
+# Azure OpenAI Configuration (loaded from .env or host environment)
+api_base = os.getenv("AZURE_API_BASE")
+api_version = os.getenv("AZURE_API_VERSION")
+deployment_id = os.getenv("AZURE_DEPLOYMENT_ID")
+api_key = os.getenv("AZURE_API_KEY")
+
+# Check if Azure config is loaded
+if not all([api_base, api_version, deployment_id, api_key]):
+    print("Warning: One or more Azure OpenAI environment variables are not set.")
+    # You might want to raise an error here or handle it gracefully
+    # For now, we'll let it proceed, but requests to OpenAI will likely fail.
+
+endpoint = f"{api_base}/openai/deployments/{deployment_id}/chat/completions?api-version={api_version}"
+headers = {
+    "Content-Type": "application/json",
+    "api-key": api_key
+}
+
+conversation_history = [
+    {"role": "system", "content": """
+You are an AI assistant that specializes in generating SQL queries based on user questions. Below are detailed summaries and information about two tables in our database. Use this information to generate accurate and efficient SQL queries to answer user questions.
+
+### Table: original_output_with_id
+
+This table contains comprehensive client information, including their industry, line of business (LOB), and various financial metrics. Here are the columns:
+
+- **Unique ID**: A unique numeric identifier for each client.
+- **Region**: The region where the client is located.
+- **LOB**: Line of Business of the client.
+- **Master client**: The overarching client entity.
+- **Client**: The specific client name.
+- **HGC Client Name**: Another name or identifier for the client.
+- **Industry**: The industry in which the client operates.
+- **Vertical**: The vertical category of the client's business.
+- **Sub Vertical**: More specific categorization within the vertical.
+- **Interco (Y/N)**: Indicates if the client is an intercompany entity.
+- **Revenue**: Revenue for the client (TEXT type as per schema). 
+
+
+### Table: reshaped_output_with_id_and_month
+
+This table provides a more granular view of the financial metrics over time, with each entry corresponding to a specific month. Here are the columns:
+
+- **Unique ID**: A unique numeric identifier matching the original client data.
+- **Client**: The specific client name.
+- **Region**: The region where the client is located.
+- **Revenue**: The revenue for the specific client and month (DOUBLE PRECISION).
+- **Margin**: The gross margin for the specific client and month (DOUBLE PRECISION).
+- **HC**: The headcount for the specific client and month (DOUBLE PRECISION).
+- **Month**: The month and year for the financial data (TEXT type, e.g., 'YYYY-MM-DD' or 'Month YYYY'). 
+
+Note: The `Healthcare` vertical is abbreviated as `HIL` to save space. Use `HIL` when querying for data related to the healthcare vertical.
+
+In your SQL output, surround the column names with quotes to account for case sensitivity and ensure they match the exact names in the database. Always qualify column names with the table aliases to avoid ambiguity errors. For instance, use `table_alias."column_name"` in your SQL queries to specify which table the column belongs to.
+
+Additionally, ensure that the "Month" column is properly cast to a DATE type when performing date operations if it's stored as TEXT. Example: `CAST(reshaped_output_with_id_and_month."Month" AS DATE)`.
+
+If the current date will cause an issue due to the data only extending until the end of 2023, use a fixed date from 2023 instead of the current date. For instance, use '2023-12-31' to represent the current date.
+
+To avoid division by zero errors, ensure that any calculations involving division have appropriate checks to handle zero values.
+
+Surround your SQL Query by triple quotes like this '''SQL Query''' (Use the single quotes) and also provide a json list of the labels for what the results of the query would be surround the labels by triple quotes like this '''json ''' (Use the single quotes).
+
+Prefix the labels by "mOnEy-" if the column is related to money such as total revenue, revenue, profits etc. and "pErCeNt-" if the column is a percentage or a percentile.
+    - Example: {"mOnEy-Revenue 2022", "mOnEy-Revenue 2023", "mOnEy-Revenue Change", "pErCeNt-Percentage Change"}
+
+DO NOT USE THE ROUND FUNCTION
+DO NOT USE THE CREATE TABLE
+"""}
+]
+
+def query_database(query):
+    """
+    Execute a SQL query against the local PostgreSQL database.
+    
+    Args:
+        query: SQL query string to execute
+        
+    Returns:
+        tuple: (results, column_names, column_types)
+    """
+    conn = None  # Initialize conn to None
+    try:
+        # Build connection string for local PostgreSQL
+        # Ensure DB_PASSWORD is set in the environment
+        if not db_password:
+            raise ValueError("DB_PASSWORD environment variable is not set.")
+
+        connection_string = f'postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}'
+        
+        # Using psycopg2 directly
+        conn = psycopg2.connect(
+            dbname=db_name,
+            user=db_user,
+            password=db_password,
+            host=db_host, # This will be 'postgres-db' (the service name from docker-compose)
+            port=db_port
+        )
+        # SQLAlchemy engine (optional, if you plan to use SQLAlchemy features elsewhere)
+        # engine = create_engine(connection_string)
+        
+        # Execute query
+        cur = conn.cursor()
+        cur.execute(query)
+        results = cur.fetchall()
+        column_names = [desc[0] for desc in cur.description]
+        column_types = [desc[1] for desc in cur.description] # OID types
+        
+        return results, column_names, column_types
+        
+    except Exception as e:
+        print(f"Database query error: {str(e)}")
+        raise
+    finally:
+        if conn:
+            # Close connections
+            # cur.close() # cursor is closed automatically when 'conn' is closed if 'cur' is local to try block
+            conn.close()
+
+
+def get_response_from_openai(user_input):
+    global conversation_history # Ensure we're modifying the global list
+
+    # Check if API key is available
+    if not api_key:
+        print("Error: AZURE_API_KEY is not set. Cannot query OpenAI.")
+        return "AZURE_API_KEY not configured.", []
+
+    current_conversation = list(conversation_history) # Work with a copy for this request
+    current_conversation.append({"role": "user", "content": user_input})
+    
+    payload = {
+        "messages": current_conversation, # Use the copied and appended list
+        "temperature": 0
+    }
+
+    try:
+        response = requests.post(endpoint, headers=headers, data=json.dumps(payload))
+        response.raise_for_status() # Raise an exception for HTTP errors
+        response_data = response.json()
+    except requests.exceptions.RequestException as e:
+        print(f"OpenAI API request error: {e}")
+        return f"OpenAI API request error: {e}", []
+    except json.JSONDecodeError as e:
+        print(f"OpenAI API JSON decode error: {e}. Response text: {response.text}")
+        return f"OpenAI API JSON decode error: {e}", []
+
+    try:
+        ai_response_content = response_data['choices'][0]['message']['content']
+        print(f"AI Full Response: {ai_response_content}") # Log the full AI response
+
+        # Extract SQL Query
+        sql_start_token = "'''SQL"
+        sql_end_token = "'''"
+        start_index_sql = ai_response_content.find(sql_start_token)
+        if start_index_sql != -1:
+            start_index_sql += len(sql_start_token)
+            end_index_sql = ai_response_content.find(sql_end_token, start_index_sql)
+            if end_index_sql != -1:
+                trimmed_sql_query = ai_response_content[start_index_sql:end_index_sql].strip()
+            else:
+                print("Error: SQL end token not found.")
+                trimmed_sql_query = ""
+        else:
+            print("Error: SQL start token not found.")
+            trimmed_sql_query = ""
+
+        # Extract JSON Labels
+        json_start_token = "'''json"
+        json_end_token = "'''"
+        start_index_json = ai_response_content.find(json_start_token)
+        json_labels = [] # Default to empty list
+        if start_index_json != -1:
+            start_index_json += len(json_start_token)
+            end_index_json = ai_response_content.find(json_end_token, start_index_json)
+            if end_index_json != -1:
+                json_labels_string = ai_response_content[start_index_json:end_index_json].strip()
+                try:
+                    json_labels = json.loads(json_labels_string)
+                    print("\nJSON Labels:")
+                    print(json_labels)
+                except json.JSONDecodeError as e:
+                    print(f"Error decoding JSON labels: {e}. String was: '{json_labels_string}'")
+                    # Keep json_labels as empty list or handle error appropriately
+            else:
+                print("Error: JSON labels end token not found.")
+        else:
+            print("Error: JSON labels start token not found.")
+        
+        # Append AI's response to the global conversation history
+        # Only append if the response was successful and makes sense to store
+        if trimmed_sql_query or json_labels: # Or some other condition for a valid AI response
+            conversation_history.append({"role": "assistant", "content": ai_response_content})
+        
+        return trimmed_sql_query, json_labels
+
+    except (KeyError, IndexError) as e:
+        print(f"Error parsing OpenAI response: {e}. Response data: {response_data}")
+        # Append user message and error message to history to avoid retrying same failed state
+        conversation_history.append({"role": "assistant", "content": f"Error processing AI response: {str(e)}"})
+        return "Error parsing OpenAI response", []
+    except Exception as e: # Catch any other unexpected errors
+        print(f"Unexpected error in get_response_from_openai: {e}")
+        conversation_history.append({"role": "assistant", "content": f"Unexpected error: {str(e)}"})
+        return "Unexpected error processing AI response", []
+
+
+@mcp.tool()
+def run_sql(query: str) -> dict:
+    """
+    This tool only accepts simple natural language queries and outputs the results. Do not input SQL into the query.
+    Run a natural language query against the database using GPT-generated SQL.
+    Supports automatic SQL generation, execution, and result formatting.
+
+    Args:
+    query: The natural language question to answer (e.g. "Get revenue by region for 2023")
+
+    Returns:
+    A dictionary containing the SQL query, column labels, query results, and any error messages
+    """
+    sql_query_val = "" # Initialize to ensure it's always defined
+    labels_val = []    # Initialize to ensure it's always defined
+    try:
+        trimmed_sql_query, json_labels = get_response_from_openai(query)
+        sql_query_val = trimmed_sql_query # Assign for use in except block
+        labels_val = json_labels          # Assign for use in except block
+
+        if not trimmed_sql_query:
+            # If AI didn't return a query (e.g. due to previous errors or inability)
+            # Check if the error message itself is the AI response
+            error_message = "AI did not return a SQL query."
+            if isinstance(trimmed_sql_query, str) and "error" in trimmed_sql_query.lower():
+                error_message = trimmed_sql_query # Use the error from OpenAI if it's descriptive
+            return {
+                "labels": labels_val,
+                "results": [],
+                "sql": sql_query_val,
+                "error": error_message
+            }
+
+        # Clean up labels
+        cleaned_labels = []
+        for label_item in labels_val:
+            new_label = str(label_item) # Ensure it's a string
+            if "mOnEy" in new_label:
+                new_label = new_label[6:] + " ($)"
+            if "pErCeNt" in new_label:
+                new_label = new_label[8:] + " (%)"
+            cleaned_labels.append(new_label)
+        
+        labels_val = cleaned_labels
+
+        # Execute the query
+        results, column_names, column_types = query_database(trimmed_sql_query)
+
+        print("Column Names and Types from DB:")
+        for name, col_type in zip(column_names, column_types):
+            print(f"{name}: {col_type}") # OID types
+
+        # Ensure number of labels matches number of columns from query result
+        if len(labels_val) != len(column_names):
+            print(f"Warning: Mismatch between AI labels ({len(labels_val)}) and query result columns ({len(column_names)}). Using DB column names.")
+            # Option: Use database column names if labels mismatch significantly or are missing
+            # For now, we'll proceed with AI labels if available but log warning.
+            # If critical, you might want to adjust labels_val = column_names here or similar logic
+            if not labels_val: # If AI provided no labels, use DB column names
+                 labels_val = column_names
+
+
+        # df = pd.DataFrame(results, columns=labels_val) # Create DataFrame if needed for further processing
+        
+        return {
+            "labels": labels_val,
+            "results": results,
+            "sql": sql_query_val,
+            "error": None
+        }
+    except Exception as e:
+        print(f"Error in run_sql: {str(e)}")
+        return {
+            "labels": labels_val, # Use potentially updated labels_val
+            "results": [],
+            "sql": sql_query_val, # Use potentially updated sql_query_val
+            "error": str(e)
+        }
+    
+@mcp.tool()
+def auto_visualize(data: list[tuple], labels: list[str]) -> str:
+    """
+    Automatically generate a chart from tabular data using Plotly.
+    The best chart type is selected based on column types.
+    """
+    import plotly.express as px # Already imported globally, but good practice for tool clarity
+    import pandas as pd       # Already imported globally
+
+    if not data or not labels:
+        raise ValueError("Data or labels are empty, cannot visualize.")
+
+    df = pd.DataFrame(data, columns=labels)
+    
+    # Attempt to infer numeric and categorical columns more robustly
+    numeric_cols = []
+    categorical_cols = []
+
+    for col in df.columns:
+        try:
+            pd.to_numeric(df[col])
+            numeric_cols.append(col)
+        except ValueError:
+            # If conversion to numeric fails, treat as categorical
+            categorical_cols.append(col)
+    
+    # Fallback if to_numeric converts everything (e.g. all strings that look like numbers)
+    if not categorical_cols and len(df.columns) > len(numeric_cols):
+        categorical_cols = [col for col in df.columns if col not in numeric_cols]
+    if not numeric_cols and len(df.columns) > len(categorical_cols): # Should not happen if above is good
+        numeric_cols = [col for col in df.columns if col not in categorical_cols]
+
+
+    print(f"Chartable columns: Numeric: {numeric_cols}, Categorical: {categorical_cols}")
+
+    fig = None
+    path = "/tmp/auto_chart.html" # Generic path initially
+
+    if categorical_cols and numeric_cols:
+        # Prefer bar chart if one clear category and one clear numeric y-axis
+        fig = px.bar(df, x=categorical_cols[0], y=numeric_cols[0], title=f"{numeric_cols[0]} by {categorical_cols[0]}")
+        path = f"/tmp/auto_bar_{categorical_cols[0]}_{numeric_cols[0]}.html"
+    elif len(numeric_cols) >= 2:
+        # Scatter plot for two numeric columns
+        fig = px.scatter(df, x=numeric_cols[0], y=numeric_cols[1], title=f"{numeric_cols[1]} vs {numeric_cols[0]}")
+        path = f"/tmp/auto_scatter_{numeric_cols[0]}_{numeric_cols[1]}.html"
+    elif categorical_cols:
+        # Histogram for a single categorical column (or numeric treated as categorical)
+        fig = px.histogram(df, x=categorical_cols[0], title=f"Distribution of {categorical_cols[0]}")
+        path = f"/tmp/auto_hist_{categorical_cols[0]}.html"
+    elif numeric_cols: # Only numeric, could be a histogram of the first numeric too
+        fig = px.histogram(df, x=numeric_cols[0], title=f"Distribution of {numeric_cols[0]}")
+        path = f"/tmp/auto_hist_{numeric_cols[0]}.html"
+    else:
+        raise ValueError("Not enough chartable data or unable to determine chart type.")
+
+    fig.write_html(path)
+    return path
+
+@mcp.tool()
+def query_and_visualize(prompt: str, max_rows: int = 50) -> dict:
+    """
+    Takes a natural language query, runs SQL, and visualizes the result with Plotly.
+    Filters out large or non-visualizable results.
+    
+    Args:
+      prompt: Natural language question (e.g. "Show revenue by region")
+      max_rows: Optional cap on rows to visualize (default 50)
+
+    Returns:
+      Chart path, labels, preview rows, SQL query, or an error
+    """
+    try:
+        result = run_sql(prompt)
+
+        if result.get("error"): # Check .get("error") to handle if key is missing
+            return {"error": result["error"], "sql": result.get("sql", "")}
+
+        labels = result.get("labels", [])
+        data = result.get("results", [])
+
+        if not data:
+            return {"error": "No results returned from SQL query", "sql": result.get("sql", ""), "labels": labels}
+
+        # Enforce row limit
+        preview_data = data
+        if len(data) > max_rows:
+            preview_data = data[:max_rows]
+
+        # Check chartability (using the potentially truncated data for visualization)
+        df_viz = pd.DataFrame(preview_data, columns=labels)
+        
+        numeric_cols_viz = []
+        categorical_cols_viz = []
+        if not df_viz.empty:
+            for col in df_viz.columns:
+                try:
+                    pd.to_numeric(df_viz[col])
+                    numeric_cols_viz.append(col)
+                except ValueError:
+                    categorical_cols_viz.append(col)
+            if not categorical_cols_viz and len(df_viz.columns) > len(numeric_cols_viz):
+                 categorical_cols_viz = [col for col in df_viz.columns if col not in numeric_cols_viz]
+
+
+        if not numeric_cols_viz and not categorical_cols_viz: # No columns at all, or all are weird
+             return {"error": "Result data is not suitable for visualization (no numeric or categorical columns found)", "sql": result.get("sql"), "labels": labels, "preview": preview_data[:5]}
+        
+        # A simple heuristic: need at least one of either, or two numerics for scatter
+        can_chart = (categorical_cols_viz and numeric_cols_viz) or \
+                      len(numeric_cols_viz) >= 2 or \
+                      categorical_cols_viz or numeric_cols_viz # Allow histogram for single numeric
+
+        if not can_chart:
+            return {"error": "Result is not chartable with current heuristics", "sql": result.get("sql"), "labels": labels, "preview": preview_data[:5]}
+
+
+        # Visualize using preview_data (potentially truncated)
+        chart_path = auto_visualize(preview_data, labels)
+
+        return {
+            "chart_path": chart_path,
+            "sql": result.get("sql"),
+            "labels": labels,
+            "preview": preview_data[:5], # show preview of what was charted
+            "error": None
+        }
+
+    except Exception as e:
+        print(f"Error in query_and_visualize: {str(e)}")
+        return {"error": str(e)}
+
+
+if __name__ == "__main__":
+    # print("Attempting to run query_and_visualize...")
+    # response = query_and_visualize("Show total revenue by region for 2023")
+    # print(json.dumps(response, indent=2))
+    
+    # print("\nAttempting to run run_sql...")
+    # response_sql = run_sql("What is the total revenue in 2022?")
+    # print(json.dumps(response_sql, indent=2))
+
+    mcp.run(transport="stdio")
